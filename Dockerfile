@@ -1,31 +1,23 @@
-# STAGE 1: Build environment
+# STAGE 1: build the binary and generate the dataset
 FROM ubuntu:22.04 AS builder
 
-# Prevent interactive prompts during build
 ENV DEBIAN_FRONTEND=noninteractive
-
-# Install build tools
-RUN apt-get update && apt-get install -y \
-    g++ \
-    cmake \
-    make \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        g++ cmake make python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY . .
+COPY CMakeLists.txt main.cpp generate_data.py ./
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+# data.csv is not in git, so it is generated during the build
+RUN python3 generate_data.py
 
-# Compile the optimized binary
-RUN mkdir build && cd build && \
-    cmake -DCMAKE_BUILD_TYPE=Release .. && \
-    make
-
-# STAGE 2: Runtime environment (The "Lean" image)
+# STAGE 2: runtime image with only the binary and the data, no toolchain
 FROM ubuntu:22.04
 
-WORKDIR /root/
-# Only copy the compiled binary and data from the builder stage
-COPY --from=builder /app/build/DataIngestor .
-COPY --from=builder /app/data.csv .
+RUN useradd --create-home ingestor
+WORKDIR /home/ingestor
+COPY --from=builder /app/build/DataIngestor /app/data.csv ./
+USER ingestor
 
-# Run the binary
 CMD ["./DataIngestor"]

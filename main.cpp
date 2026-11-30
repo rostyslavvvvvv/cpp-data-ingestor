@@ -1,122 +1,125 @@
 /**
  * @file main.cpp
- * @brief High-performance, lock-free CSV data ingestor.
- * * This engine demonstrates "Mechanical Sympathy" by using lock-free 
- * synchronization and local thread aggregation to maximize CPU throughput.
+ * @brief Multithreaded CSV ingestion engine.
+ *
+ * Reads a CSV of transactions into memory, gives each hardware thread one
+ * contiguous range of rows, and parses the ranges in parallel. Each thread
+ * aggregates locally and publishes its result once, so threads do not
+ * contend on shared state while parsing.
+ *
+ * Timing covers only the parallel parse (file reading is excluded) and is
+ * repeated many times, because a single measurement is mostly noise.
+ *
+ * Usage: ./DataIngestor [runs]    (default: 30 runs)
  */
 
-#include <iostream>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <fstream>
-#include <vector>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
-#include <mutex>
-#include <chrono>
-#include <sstream>
-#include <atomic>
-#include <functional>
+#include <vector>
 
-struct Transaction {
-    int id;
-    std::string name;
-    double amount;
-    std::string timestamp;
+struct ThreadResult {
+    double total = 0.0;
+    uint64_t dropped = 0;
 };
 
-// Global atomic to track throughput across all threads
-std::atomic<uint64_t> globalProcessedCount{0};
+// Rows parsed by all threads. Each thread adds to it once, at the end;
+// relaxed ordering is enough because the value is only read after join().
+std::atomic<uint64_t> g_parsedRows{0};
 
-/**
- * @brief Processes a data chunk without hitting a global lock.
- */
-void processChunk(const std::vector<std::string>& chunk, int threadId, double& threadOutTotal) {
-    int processedCount = 0;
-    double threadTotalAmount = 0.0;
+// Parses rows [begin, end). Threads share `lines` read-only, so no copies are
+// needed; each thread writes only its own ThreadResult.
+void processRange(const std::vector<std::string>& lines, size_t begin, size_t end,
+                  ThreadResult& out) {
+    ThreadResult local;
+    uint64_t parsed = 0;
 
-    for (const auto& line : chunk) {
-        if (line.empty() || line.find("transaction_amount") != std::string::npos) {
+    for (size_t i = begin; i < end; ++i) {
+        std::stringstream ss(lines[i]);
+        std::string id, name, amount, timestamp;
+        if (!std::getline(ss, id, ',') || !std::getline(ss, name, ',') ||
+            !std::getline(ss, amount, ',') || !std::getline(ss, timestamp)) {
+            ++local.dropped;            // too few fields
             continue;
         }
-
-        std::stringstream ss(line);
-        std::string item;
-        Transaction tx;
-
         try {
-            std::getline(ss, item, ','); tx.id = std::stoi(item);
-            std::getline(ss, item, ','); tx.name = item;
-            std::getline(ss, item, ','); tx.amount = std::stod(item);
-            std::getline(ss, item, ','); tx.timestamp = item;
-
-            threadTotalAmount += tx.amount;
-            processedCount++;
-        } catch (...) {
-            // Drop malformed rows to maintain engine throughput
-            continue;
+            (void)std::stoi(id);        // validate the id column
+            local.total += std::stod(amount);
+            ++parsed;
+        } catch (const std::exception&) {
+            ++local.dropped;            // malformed number: count it, keep going
         }
     }
 
-    // UPDATE PHASE: Perform synchronization once per thread to minimize cache contention.
-    // memory_order_relaxed is used as we only care about the final sum, not atomicity between increments.
-    globalProcessedCount.fetch_add(processedCount, std::memory_order_relaxed);        
-    threadOutTotal = threadTotalAmount;
+    g_parsedRows.fetch_add(parsed, std::memory_order_relaxed);
+    out = local;
 }
 
-int main() {
-    auto start_time = std::chrono::high_resolution_clock::now();
-    std::string filename = "data.csv";
-    std::ifstream file(filename);
+int main(int argc, char* argv[]) {
+    const int runs = (argc > 1) ? std::max(1, std::atoi(argv[1])) : 30;
 
+    std::ifstream file("data.csv");
     if (!file.is_open()) {
-        std::cerr << "Error: Could not locate " << filename << "\n";
+        std::cerr << "Error: data.csv not found. Run: python3 generate_data.py\n";
         return 1;
     }
-
-    std::vector<std::string> allLines;
+    std::vector<std::string> lines;
     std::string line;
-
-    // Ingest dataset into memory (Optimization: avoid I/O bottlenecks during timing)
+    std::getline(file, line);                          // skip the header row
     while (std::getline(file, line)) {
-        allLines.push_back(line);
+        if (!line.empty()) lines.push_back(std::move(line));
     }
-    file.close();
 
-    // Dynamically scale based on hardware concurrency
-    int numThreads = std::thread::hardware_concurrency();
+    unsigned numThreads = std::thread::hardware_concurrency();
     if (numThreads == 0) numThreads = 4;
+    numThreads = std::max(1u, std::min<unsigned>(numThreads, lines.size()));
+    const size_t chunk = lines.size() / numThreads;
 
-    std::vector<std::thread> threads;
-    std::vector<double> threadTotals(numThreads, 0.0);
-    size_t chunkSize = allLines.size() / numThreads;
+    std::vector<double> timesMs;
+    std::vector<ThreadResult> results(numThreads);
 
-    for (int i = 0; i < numThreads; ++i) {
-        int startIdx = i * chunkSize;
-        int endIdx = (i == numThreads - 1) ? allLines.size() : startIdx + chunkSize;
+    for (int run = 0; run < runs; ++run) {
+        g_parsedRows.store(0, std::memory_order_relaxed);
+        auto start = std::chrono::steady_clock::now();
 
-        std::vector<std::string> chunk(allLines.begin() + startIdx, allLines.begin() + endIdx);
-        
-        // Use std::ref to pass original vector elements to avoid copying overhead
-        threads.push_back(std::thread(processChunk, chunk, i, std::ref(threadTotals[i])));
+        std::vector<std::thread> threads;
+        threads.reserve(numThreads);
+        for (unsigned t = 0; t < numThreads; ++t) {
+            size_t begin = t * chunk;
+            size_t end = (t == numThreads - 1) ? lines.size() : begin + chunk;
+            threads.emplace_back(processRange, std::cref(lines), begin, end,
+                                 std::ref(results[t]));
+        }
+        for (auto& th : threads) th.join();
+
+        auto stop = std::chrono::steady_clock::now();
+        timesMs.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
     }
 
-    for (auto& t : threads) {
-        t.join();
+    double total = 0.0;
+    uint64_t dropped = 0;
+    for (const auto& r : results) {
+        total += r.total;
+        dropped += r.dropped;
     }
 
-    auto end_time = std::chrono::high_resolution_clock::now();
-    std::chrono::duration<double, std::milli> ms_double = end_time - start_time;
-
-    // Manual aggregation of doubles (C++17 workaround as atomic<double> is C++20+)
-    double finalTotalAmount = 0.0;
-    for (double t : threadTotals) {
-        finalTotalAmount += t;
-    }
-
-    std::cout << "==========================================\n";
-    std::cout << "Ingestion pipeline completed in " << ms_double.count() << " ms\n";
-    std::cout << "Total Rows Processed: " << globalProcessedCount.load() << "\n";
-    std::cout << "Total Amount: $" << finalTotalAmount << "\n";
-    std::cout << "==========================================\n";
-
+    std::sort(timesMs.begin(), timesMs.end());
+    std::cout << std::fixed << std::setprecision(2)
+              << "Rows: " << lines.size() << " | parsed: " << g_parsedRows.load()
+              << " | dropped: " << dropped << " | threads: " << numThreads << "\n"
+              << "Total amount: " << total << "\n"
+              << "Parse time over " << runs << " runs: median "
+              << timesMs[timesMs.size() / 2] << " ms, min " << timesMs.front()
+              << " ms, max " << timesMs.back() << " ms\n";
     return 0;
 }
