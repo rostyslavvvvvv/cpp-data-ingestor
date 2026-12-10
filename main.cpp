@@ -16,7 +16,8 @@
  * Timing covers only the parallel parse (file reading is excluded) and is
  * repeated many times, because a single measurement is mostly noise.
  *
- * Usage: ./DataIngestor [runs] [stream|fast]    (default: 30 runs, fast)
+ * Usage: ./DataIngestor [runs] [stream|fast] [threads]
+ *        (default: 30 runs, fast parser, one thread per CPU core)
  */
 
 #include <algorithm>
@@ -165,6 +166,7 @@ int main(int argc, char* argv[]) {
 
     unsigned numThreads = std::thread::hardware_concurrency();
     if (numThreads == 0) numThreads = 4;
+    if (argc > 3) numThreads = static_cast<unsigned>(std::max(1, std::atoi(argv[3])));
     numThreads = std::max(1u, std::min<unsigned>(numThreads, lines.size()));
     const size_t chunk = lines.size() / numThreads;
 
