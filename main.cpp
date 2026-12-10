@@ -123,27 +123,25 @@ bool parseRowFast(std::string_view row, int64_t& cents) {
 template <Parser P>
 void processRange(const std::vector<std::string>& lines, size_t begin, size_t end,
                   ThreadResult& out) {
-    ThreadResult local;
-    uint64_t parsed = 0;
+    int64_t totalCents = 0;
+    uint64_t counts[2] = {0, 0};        // counts[0] = dropped, counts[1] = parsed
 
     for (size_t i = begin; i < end; ++i) {
-        int64_t cents = 0;
+        int64_t cents = 0;              // stays 0 if the row is malformed
         bool ok;
         if constexpr (P == Parser::Fast) {
             ok = parseRowFast(lines[i], cents);
         } else {
             ok = parseRowStream(lines[i], cents);
         }
-        if (ok) {
-            local.totalCents += cents;
-            ++parsed;
-        } else {
-            ++local.dropped;            // malformed row: count it, keep going
-        }
+        // No if/else: a bad row adds 0, and ok (0 or 1) picks the counter.
+        totalCents += cents;
+        ++counts[ok];
     }
 
-    g_parsedRows.fetch_add(parsed, std::memory_order_relaxed);
-    out = local;
+    g_parsedRows.fetch_add(counts[1], std::memory_order_relaxed);
+    out.totalCents = totalCents;
+    out.dropped = counts[0];
 }
 
 int main(int argc, char* argv[]) {
