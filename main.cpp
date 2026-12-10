@@ -117,17 +117,23 @@ bool parseRowFast(std::string_view row, int64_t& cents) {
     return toUnsigned(fields[0], id) && toCents(fields[2], cents);
 }
 
-// Parses rows [begin, end). Threads share `lines` read-only, so no copies are
-// needed; each thread writes only its own ThreadResult.
+// Each thread parses rows [begin, end) of the shared vector and only
+// writes its own result, so no locking is needed.
+// Templated on the parser: the choice is made at compile time, not per row.
+template <Parser P>
 void processRange(const std::vector<std::string>& lines, size_t begin, size_t end,
-                  Parser parser, ThreadResult& out) {
+                  ThreadResult& out) {
     ThreadResult local;
     uint64_t parsed = 0;
 
     for (size_t i = begin; i < end; ++i) {
         int64_t cents = 0;
-        const bool ok = (parser == Parser::Fast) ? parseRowFast(lines[i], cents)
-                                                 : parseRowStream(lines[i], cents);
+        bool ok;
+        if constexpr (P == Parser::Fast) {
+            ok = parseRowFast(lines[i], cents);
+        } else {
+            ok = parseRowStream(lines[i], cents);
+        }
         if (ok) {
             local.totalCents += cents;
             ++parsed;
@@ -182,8 +188,13 @@ int main(int argc, char* argv[]) {
         for (unsigned t = 0; t < numThreads; ++t) {
             size_t begin = t * chunk;
             size_t end = (t == numThreads - 1) ? lines.size() : begin + chunk;
-            threads.emplace_back(processRange, std::cref(lines), begin, end, parser,
-                                 std::ref(results[t]));
+            if (parser == Parser::Fast) {
+                threads.emplace_back(processRange<Parser::Fast>, std::cref(lines),
+                                     begin, end, std::ref(results[t]));
+            } else {
+                threads.emplace_back(processRange<Parser::Stream>, std::cref(lines),
+                                     begin, end, std::ref(results[t]));
+            }
         }
         for (auto& th : threads) th.join();
 
